@@ -16,6 +16,9 @@
     "build:cards": "node scripts/build-card-db.ts",
     "build:cards:refresh": "node scripts/build-card-db.ts --force",
     "verify:cards": "node scripts/build-card-db.ts --verify-only",
+    "build:art": "node scripts/build-art-db.ts",
+    "build:art:refresh": "node scripts/build-art-db.ts --force",
+    "verify:art": "node scripts/build-art-db.ts --verify-only",
     "strip:metadata": "node scripts/strip-image-metadata.ts"
   },
   "dependencies": {
@@ -41,6 +44,7 @@
   "devDependencies": {
     "@types/node": "^22.20.2",
     "@types/react": "~19.2.2",
+    "jpeg-js": "^0.4.4",
     "typescript": "~5.9.2"
   }
 }

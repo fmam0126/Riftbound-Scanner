@@ -42,7 +42,8 @@ import { CameraView, useCameraPermissions, type CameraCapturedPicture } from 'ex
 import { useIsFocused } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import type { CardRecord, MatchResult } from '../types.ts';
-import { AUTO_ACCEPT_CONFIDENCE, describeMatchKind } from '../logic/match.ts';
+import { describeMatchKind } from '../logic/match.ts';
+import { describeMatchSource, isConfidentMatch } from '../logic/confidence.ts';
 import {
   CARD_ASPECT,
   createScanner,
@@ -240,32 +241,26 @@ export function ScanScreen(): React.JSX.Element {
         ? `card ${outcome.card.width}×${outcome.card.height} ` +
         `(score ${outcome.card.score.toFixed(2)}, ${outcome.detection.durationMs}ms)`
         : `card ${outcome.detection.status}: ${outcome.detection.detail}`;
+    // The artwork recogniser runs beside the text one, so a scan that reads badly
+    // can still be explained: whether it saw the picture, what it made of it, and
+    // how long it took are all things that can be wrong independently of the OCR.
+    const artwork =
+      outcome.art === null
+        ? 'art off'
+        : `art ${outcome.art.status} ${outcome.art.durationMs}ms ` +
+          `(${outcome.art.detail})\n` +
+          `match ${describeMatchSource(outcome.match)} · ` +
+          `${Math.round((outcome.match.best?.confidence ?? 0) * 100)}% sure`;
 
     setLastCrop(outcome.card);
     setDiagnostics(
       `${found} · ${outcome.pass} pass · ${outcome.durationMs}ms · ` +
       `${outcome.attempts.length} crop${outcome.attempts.length === 1 ? '' : 's'} · ` +
-      `read ${JSON.stringify(read)}`,
+      `read ${JSON.stringify(read)}\n${artwork}`,
     );
 
     return outcome.match;
   }, [guideFractions, scanner]);
-
-  /**
-   * Whether a match is good enough to save without asking.
-   *
-   * Deliberately does *not* consider whether the card is already owned. Owning a
-   * card must not stop you scanning another copy of it — the only thing that
-   * prevents a double-add is the auto-scan loop's recent-sightings window, which
-   * catches a card being seen repeatedly while it sits under the camera.
-   */
-  const isConfidentMatch = useCallback((match: MatchResult): boolean => {
-    if (match.best === null) return false;
-    return (
-      match.kind === 'exact' ||
-      (match.kind === 'fuzzy' && match.best.confidence >= AUTO_ACCEPT_CONFIDENCE)
-    );
-  }, []);
 
   /** Handles a finished scan pass, from either the timer or the manual button. */
   const handleMatch = useCallback(
@@ -293,6 +288,10 @@ export function ScanScreen(): React.JSX.Element {
         return;
       }
 
+      // The rule for this lives in `logic/confidence.ts` with the rest of the
+      // evidence arithmetic, so the screen cannot drift from what the tests
+      // exercise. It deliberately does *not* consider whether the card is already
+      // owned: owning a card must not stop you scanning another copy of it.
       if (isConfidentMatch(match)) {
         // Another copy of a card already owned is expected and allowed; the
         // collection increments rather than creating a new entry.
@@ -312,7 +311,7 @@ export function ScanScreen(): React.JSX.Element {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
       setPhase('confirm');
     },
-    [collection.owned, isConfidentMatch, recordScan],
+    [collection.owned, recordScan],
   );
 
   const { busy, runScan, resetDuplicateTracking } = useAutoScan({
@@ -653,7 +652,7 @@ function ConfirmSheet({
         </Text>
         <Text style={styles.sheetSubtitle}>
           {parsed !== null ? `Read as ${parsed.setCodeRaw} ${parsed.number} · ` : ''}
-          {describeMatchKind(result.kind)}
+          {describeMatchKind(result.kind)} · {describeMatchSource(result)}
           {result.best !== null ? ` · ${Math.round(confidence * 100)}% sure` : ''}
         </Text>
       </View>

@@ -64,12 +64,8 @@ import {
     type Quad,
     type QuadCandidate,
 } from './quad.ts';
-
-/**
- * Everything the native module exports: OpenCV's functions and object factories
- * under `OpenCV`, and the OpenCV constants as separate named exports.
- */
-type OpenCvModule = typeof import('react-native-fast-opencv');
+import { QUAD_GROWTH_FRACTION } from './geometry.ts';
+import { loadOpenCv, type OpenCvModule } from './opencv.ts';
 
 /** A decoded image, as the library's opaque `Mat` handle. */
 type MatHandle = ReturnType<OpenCvModule['OpenCV']['Mat']['createFromBase64']>;
@@ -116,17 +112,6 @@ const APPROX_EPSILON_FRACTION = 0.02;
  * keep the loop off the hundreds of tiny contours that card art produces.
  */
 const MIN_CONTOUR_PERIMETER_FRACTION = 0.15;
-
-/**
- * How far the detected corners are grown outwards before rectifying.
- *
- * An outline traced from a photograph lands a pixel or two inside the true edge,
- * and the strip that gets read is printed hard against the card's left and bottom
- * edges. Growing the quad slightly guarantees those edge pixels are inside the
- * rectified image; the sliver of background it adds is not near enough to the
- * printed number to matter.
- */
-const QUAD_GROWTH_FRACTION = 0.015;
 
 /** Prefix and retention for the rectified card images written to the cache. */
 const CROP_FILE_PREFIX = 'card-crop-';
@@ -176,26 +161,9 @@ export interface CardDetection {
 }
 
 /**
- * The binding, imported on first use rather than at the top of the file.
- *
- * `react-native-fast-opencv` throws from its module body when the native half is
- * absent — which is what a dev client built before this dependency existed sees.
- * Importing it lazily turns that into a normal `unavailable` result and lets the
- * scanner keep working the old way until the app is rebuilt, instead of failing
- * at startup with a red screen.
+ * The binding is imported lazily by `opencv.ts`, so a build without it reports
+ * `unavailable` instead of failing at startup with a red screen.
  */
-let cachedOpenCv: OpenCvModule | null | undefined;
-
-function loadOpenCv(): OpenCvModule | null {
-    if (cachedOpenCv !== undefined) return cachedOpenCv;
-    try {
-        cachedOpenCv = require('react-native-fast-opencv') as OpenCvModule;
-    } catch (error) {
-        console.warn('OpenCV card detection is unavailable:', error);
-        cachedOpenCv = null;
-    }
-    return cachedOpenCv;
-}
 
 /** A frame reduced to a size the detector works at. */
 interface WorkingImage {

@@ -91,9 +91,9 @@ next thing that happens to it is text recognition on a small high-contrast numbe
 and shown as a thumbnail next to the diagnostics line under the shutter button. A
 couple of previous crops are kept and older ones pruned on every scan, since Auto
 produces one every 1.8 seconds. The rectified card is handed back to the caller in
-`OcrOutcome.card`, along with the corners it was found at — it is the right input
-for recognising a card by its **art** rather than by its text, which needs no OCR
-at all.
+`OcrOutcome.card`, along with the corners it was found at — and it is what the
+artwork recogniser reads in section 2a below, which is why that recogniser needs no
+OCR and no second pass over the frame.
 
 Detection needs the native OpenCV module, so a development build made before it
 was added reports `card unavailable: OpenCV is not in this build` and quietly uses
@@ -163,22 +163,131 @@ The matcher (`src/logic/match.ts`) is strict about what it *won't* guess:
 - Confidence is derived from how much had to be corrected, and a **confidence of
   exactly 1 is reserved for a read that needed no correction at all**.
 
+### 2a. Recognising the card by its artwork
+
+The collector number is six characters printed small in one corner of the card. It
+is the app's weakest link: a glare across the label, a thumb over it, or one
+glyph misread is the difference between a scan and a failure. The artwork is the
+opposite problem — a large, high-contrast picture that is different for almost
+every card — so it is read as a **second, independent opinion**, and the two are
+combined (section 2b).
+
+**Why this works here and not in general.** This is not image search. The card has
+already been found and *rectified*, so the query and the reference describe the
+same view of the same object: upright, cropped to the card's edge, in the card's
+true proportions. The region of a card that holds the artwork is therefore a fixed
+fraction of the image, and a fixed fraction means the two can be compared
+pixel-for-pixel rather than searched for.
+
+**Stage 1 — the whole picture, as 145 characters.** The artwork panel is reduced
+to a 32×32 luma image and a 4×4 colour grid, and described by three things
+(`src/logic/artSignature.ts`):
+
+| Component | What it sees | What it survives |
+| --- | --- | --- |
+| **pHash** | Low-frequency DCT of the luma, thresholded at the median | Noise, JPEG ringing, slight focus error |
+| **dHash** | The sign of the brightness step between adjacent pixels | Any change of exposure or contrast |
+| **Colour grid** | Mean colour per cell, normalised per channel | The camera's white balance (by construction) |
+
+The three are combined into one 0–1 similarity, and scoring every card in the
+database costs one pass over ~64 hash bytes and 48 colour bytes each — under a
+millisecond in JavaScript, so there is no index and no shortlist data structure.
+The stored form is 145 hex characters per card, ~200 KB for the whole database.
+
+**Stage 2 — the local details.** A global description summarises, and two
+printings that share a picture summarise the same way. So the best few cards from
+stage 1 are checked with **ORB keypoints matched by brute-force Hamming distance**
+(`src/scan/artScan.ts`), which compares *where* things are rather than what the
+picture is like on average. Both the scan and the reference are reduced to the same
+80×62 box first, because ORB descriptors are only comparable at the same scale.
+This stage runs on the top 4 candidates only: a descriptor pass per card is
+affordable for a shortlist and not for 1,247 cards.
+
+**Measured, not asserted.** `tests/artMatch.test.ts` scores the entire index and
+replays a fixture of simulated photographs (`tests/fixtures/art-queries.json`,
+written by `npm run build:art -- --queries`):
+
+| Measurement | Result |
+| --- | --- |
+| Every card identified from its own artwork | 1247 / 1247 |
+| Simulated photographs identified (top-1) | 97.2% |
+| ...within the top 5 (what the confirm sheet offers) | 100% |
+| Mean similarity of the winning card | 0.910 |
+
+The simulated photographs model what a phone does to a picture of a card:
+auto-exposure and white balance, a different tone curve, soft focus, sensor noise,
+a second generation of JPEG, and — the case that genuinely hurts — a specular
+**glare** that hides part of the picture rather than degrading all of it. There are
+80 of them, sampled evenly across the sets so the figure is not a statement about
+one art style.
+
+The honest limitation, stated in the fixture's own header: those degradations are
+**modelled, not captured**, so 97.2% means "survives the effects listed above" and
+cannot prove anything about effects that were not modelled.
+
+**Two cards share an artwork, and no matcher can fix that.** TCGplayer publishes
+the *same picture* for some pairs — promo reprints of a base card, and the
+"Signature" and "Overnumbered" printings of one number. 19 such pairs exist in the
+database today, and their signatures are byte-identical. That is not a bug to be
+chased: the images are the same image. Those scans become a **question** listing
+both printings, which is exactly what OCR already does for printings that share a
+number, and it is why the app never guesses between alternatives it cannot
+distinguish.
+
+**167 cards (11.8%) have no reference image.** TCGplayer's CDN returns 403 for
+them — the images are gone upstream, not merely rate-limited. They are recorded in
+`art.json` as known gaps, they are simply absent from the index, and those cards are
+read by collector number as they always were. `npm run verify:art` distinguishes
+this expected gap from an index that is merely out of date.
+
+### 2b. One answer, from two opinions
+
+The two recognisers fail in different ways and for different reasons: OCR on a
+glare or a misread glyph, artwork on a reprinted picture. Their failures are close
+to independent, which is the whole opportunity, and `src/logic/confidence.ts` turns
+that into a single number:
+
+- **Agreement compounds.** Confidence combines as `1 - (1-a)(1-b)`, the way
+  independent evidence combines. Two readings of 0.80 and 0.85 become 0.97, not the
+  average 0.82 — averaging would treat agreement as no more informative than one
+  good read, which is the opposite of the point.
+- **Disagreement is a question, never a guess.** When the two name different
+  cards, the confirmation sheet opens with both, and the reason names both. There is
+  no rule that can arbitrate between two independent witnesses, and silently picking
+  the more confident one is how a collection acquires a card its owner does not have.
+- **A shared artwork is not a disagreement.** When each recogniser lists the other's
+  pick as an alternative, they are agreeing about a tie rather than contradicting
+  each other, and the sheet says so.
+- **One witness is one witness.** A match supported by only one recogniser keeps its
+  own confidence. With no artwork index in the build, a scan behaves exactly as it
+  did before artwork matching existed, which is what keeps the OCR path's behaviour
+  — and its tests — meaningful.
+
+The result is a single `MatchResult` carrying `source` (`ocr`, `art`, or `both`) and
+per-recogniser `contributions`, which the diagnostics line under the shutter button
+and the confirmation sheet both show. Every rule above is a pure function and is
+unit tested in `tests/confidence.test.ts`.
+
 ### 3. Confirming before saving
 
 A confident match is saved immediately, with an **Undo** button. Anything the
 matcher is unsure about opens a confirmation sheet listing every candidate, so a
-bad read can never silently corrupt the collection.
+bad read can never silently corrupt the collection. The sheet's subtitle names
+which recognisers produced the answer — collector number, artwork, or both —
+because *how* the app reached a match is part of judging whether to trust it.
 
 The case that always asks is a **genuine tie** — two printings sharing a number
 and differing only by an art qualifier, where neither ranks ahead. Note that a
 read *omitting* the art letter is not a tie: reading `OGN-007` ranks the base
 `OGN-007` strictly ahead of `OGN-007a`, because the trailing letter is too small
 to depend on, so the base printing is recorded rather than prompting on every
-scan. The alternate remains available in the candidate list.
+scan. The alternate remains available in the candidate list. Artwork ties work the
+same way, except that they include the case no method can resolve: two cards
+TCGplayer publishes the identical picture for.
 
 ### 4. The card database
 
-`src/data/cards.json` ships inside the app bundle (≈820 KB, 1414 cards across 13
+`src/data/cards.json` ships inside the app bundle (≈1 MB, 1414 cards across 13
 sets), so scanning works instantly and offline with no network call.
 
 It is generated from [TCGCSV](https://tcgcsv.com/), which republishes TCGplayer's
@@ -206,6 +315,22 @@ identifier, so they cannot produce duplicate or unreachable keys:
 Sealed product (booster boxes, champion decks, bundles) carries no `Number` field
 at all and is skipped. Regenerating reports every skipped product, so a change
 upstream is visible rather than silent.
+
+The artwork index (`src/data/art.json`) is generated the same way, from the
+`imageUrl` each card already carries, and is what the recogniser in section 2a
+reads. It is one file with two parts:
+
+| Part | Size | Read when |
+| --- | --- | --- |
+| 1,247 signatures | ~200 KB | Every scan, scored against the whole database |
+| 1,247 reference thumbnails (80×62 grayscale JPEG) | ~2.9 MB | Every scan, for the top 4 candidates only |
+
+That ~3 MB is the price of recognising a card without reading it, and it is
+measurable rather than hidden: the compiled Android bundle is 5.9 MB, of which
+about 3 MB is this file (a JSON import is embedded in the bundle as its own text).
+`npm run build:art -- --no-thumbs` writes the signatures alone (~240 KB), which
+leaves artwork matching working with a lower confidence ceiling instead of the
+keypoint pass to confirm it; the app reports the pass as unavailable and carries on.
 
 ### 5. Exporting the collection
 
@@ -328,10 +453,13 @@ outline rather than to a card the app found, and a rebuild is what changes that.
 | --- | --- |
 | `npm start` | Start the Metro bundler for an installed dev build |
 | `npm run android` / `npm run ios` | Prebuild, compile and install natively |
-| `npm test` | Run the unit test suite (211 tests, no device needed) |
+| `npm test` | Run the unit test suite (248 tests, no device needed) |
 | `npm run typecheck` | TypeScript, no emit |
 | `npm run build:cards` | Regenerate the card database from TCGCSV |
 | `npm run verify:cards` | Validate the committed card database offline |
+| `npm run build:art` | Regenerate the artwork index from TCGplayer's card images |
+| `npm run build:art:refresh` | The same, ignoring the image cache in `.cache/art/` |
+| `npm run verify:art` | Validate the committed artwork index offline |
 
 Using the app: **Scan** to add cards, **Collection** to review progress (filter by
 set, sort, long-press a row to remove a copy), **Export** to get the collection out
@@ -348,12 +476,17 @@ src/
     normalize.ts    Glyph-confusion model, digit/place-weighted distances
     parseOcr.ts     OCR text -> structured card identifier
     match.ts        Identifier -> card, with confidence and ambiguity handling
+    artSignature.ts Artwork -> pHash, dHash and a colour grid (pure)
+    artMatch.ts     Signature -> ranked cards, with a margin-aware confidence (pure)
+    confidence.ts   Two recognisers -> one answer and one confidence (pure)
     exportCollection.ts  Collection -> card-code list or CSV (pure)
   scan/
-    geometry.ts     Where the number is on a card, and how that maps to a crop
+    geometry.ts     Where the number and the artwork are on a card
     quad.ts         Which four-sided contour is the card, and how good it is (pure)
+    opencv.ts       The one lazy import of the native OpenCV binding
     cardDetect.ts   OpenCV: find the card, straighten it, write it to the cache
-    ocr.ts          Rectified card -> on-device ML Kit -> matcher
+    artScan.ts      Rectified card -> artwork signature and ORB keypoints
+    ocr.ts          Rectified card -> on-device ML Kit -> fuse -> matcher
   export/
     deliver.ts      Clipboard, share sheet, and save-to-folder routing
     ExportProvider.tsx  Export session state, shared by both entry points
@@ -361,11 +494,14 @@ src/
   screens/          Scan, Collection, Browse
   components/       ui.tsx shared pieces, ExportSheet.tsx
   data/cards.json   Generated card database (committed)
+  data/art.json     Generated artwork index: signatures + reference thumbnails
   types.ts          Shared domain types
 scripts/
   build-card-db.ts  TCGCSV -> data/cards.json
+  build-art-db.ts   TCGplayer images -> data/art.json, and the accuracy fixture
   strip-image-metadata.ts  Remove EXIF from a JPEG without re-encoding it
-tests/              211 unit tests over the pure logic, run against real data
+tests/              248 unit tests over the pure logic, run against real data
+  fixtures/art-queries.json  Simulated scans, for the artwork accuracy numbers
 testImage/
   ogn-160.jpg       Real card photo used to measure the card and label geometry
 ```

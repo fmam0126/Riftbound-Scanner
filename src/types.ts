@@ -145,6 +145,29 @@ export interface CardMatch {
   kind: MatchKind;
 }
 
+/**
+ * Which recognisers contributed to a match.
+ *
+ * The collector number and the artwork are read independently and carry
+ * different failure modes — a glare over the label versus a reprinted artwork —
+ * so the app tracks where an answer came from and how much each recogniser
+ * believed it. That is what lets agreement between the two be treated as much
+ * stronger evidence than either alone (see `logic/confidence.ts`).
+ */
+export type MatchSource = 'ocr' | 'art' | 'both';
+
+/** How each recogniser scored the card that won. */
+export interface MatchContributions {
+  /** Confidence from the collector number, or null when OCR produced nothing. */
+  ocr: number | null;
+  /** Confidence from the artwork, or null when no art database was available. */
+  art: number | null;
+  /** True when the keypoint pass confirmed the winning card's artwork. */
+  artVerified: boolean;
+  /** True when the two recognisers named *different* cards. */
+  conflict: boolean;
+}
+
 export interface MatchResult {
   kind: MatchKind;
   parsed: ParsedCardId | null;
@@ -154,4 +177,8 @@ export interface MatchResult {
   candidates: CardMatch[];
   /** Human-readable explanation, surfaced in the UI when confidence is low. */
   reason: string;
+  /** Which recognisers produced this result. Absent on a raw OCR match. */
+  source?: MatchSource;
+  /** Per-recogniser scores for the winning card. Absent on a raw OCR match. */
+  contributions?: MatchContributions;
 }

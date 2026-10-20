@@ -31,11 +31,15 @@ import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 
 import type { CardDatabase, MatchResult } from '../types.ts';
 import { buildIndex, matchOcrText, type CardIndex } from '../logic/match.ts';
+import { fuseMatches } from '../logic/confidence.ts';
+import type { ArtIndex } from '../logic/artMatch.ts';
+import { getArtIndex } from '../data/art.ts';
 import {
   detectAndRectifyCard,
   type CardCrop,
   type CardDetection,
 } from './cardDetect.ts';
+import { scanArtwork, type ArtOutcome } from './artScan.ts';
 import {
   NUMBER_LABEL_IN_CARD,
   NUMBER_LABEL_IN_GUIDE,
@@ -81,13 +85,18 @@ export interface OcrOutcome {
    * The card as OpenCV found and rectified it, when it found one.
    *
    * This is the whole card, upright and in its true proportions — the image every
-   * pass read from, and the one to hold on to for recognising a card without OCR.
-   * A caller that wants only that, and no text read at all, can skip this module
-   * and call `detectAndRectifyCard` directly.
+   * pass read from, and the image the artwork recogniser works from too.
    */
   card: CardCrop | null;
   /** How the card was found, for the diagnostics line and for tuning. */
   detection: CardDetection;
+  /**
+   * What the artwork recogniser made of the card, or null when it did not run.
+   *
+   * Kept separate from `match` — which is the *fused* answer — so the diagnostics
+   * line can say which recognisers contributed and how sure each of them was.
+   */
+  art: ArtOutcome | null;
 }
 
 export interface ScanOptions {
@@ -111,6 +120,16 @@ export interface ScanOptions {
    * a frame is being investigated on a device where detection misbehaves.
    */
   detectCard?: boolean;
+  /**
+   * The artwork matcher's index. When given, the rectified card's artwork is
+   * recognised as well and the two results are fused (`logic/confidence.ts`), so a
+   * number and a picture that agree are treated as a stronger answer than either
+   * alone, and one that disagrees asks instead of guessing.
+   *
+   * Omitted when the build has no artwork index, in which case a scan is read by
+   * collector number exactly as it was before artwork matching existed.
+   */
+  artwork?: ArtIndex;
 }
 
 /** Crops an image to a fractional region and returns the new local URI. */
@@ -170,6 +189,14 @@ interface SourceImage {
  * match and no later pass does better. Without that second rule a blurry exact
  * read of the label would be discarded in favour of a worse guess from the
  * noisier whole-card pass.
+ *
+ * Once the text has been read, the card's **artwork** is recognised from the same
+ * rectified image (see `artScan.ts`), and the two results are fused into the single
+ * `match` this returns. The artwork is a genuinely independent second opinion —
+ * it fails on a reprint where the text succeeds, and succeeds on a glare where the
+ * text fails — so the fusion treats agreement as much stronger evidence than
+ * either reading alone, and disagreement as a question rather than a guess. When
+ * no artwork index is available the OCR result is returned untouched.
  */
 export async function scanPhoto(
   index: CardIndex,
@@ -239,33 +266,56 @@ export async function scanPhoto(
       best = { text, pass: step.pass, match };
     }
     if (confident && match.best !== null) {
-      return { text, pass: step.pass, attempts, match, durationMs: Date.now() - started, card, detection };
+      // A confident read is the answer from this recogniser; the later passes
+      // exist only to rescue a failure, and would now be a worse guess from a
+      // noisier image.
+      best = { text, pass: step.pass, match };
+      break;
     }
-  }
-
-  if (best !== null) {
-    return {
-      text: best.text,
-      pass: best.pass,
-      attempts,
-      match: best.match,
-      durationMs: Date.now() - started,
-      card,
-      detection,
-    };
   }
 
   // Nothing matched anywhere; report the label pass's text, since that is the
   // input the user can most easily fix by adjusting the card.
   const labelAttempt = attempts.find((a) => a.pass === 'label');
-  return {
+  const fromOcr: { text: string; pass: ScanPass; match: MatchResult } = best ?? {
     text: labelAttempt?.text ?? '',
     pass: 'label',
-    attempts,
     match: matchOcrText(index, labelAttempt?.text ?? ''),
+  };
+
+  /**
+   * The second opinion.
+   *
+   * Only possible once the card has been found, because it reads the artwork out
+   * of the rectified card rather than out of the frame: the region of a card the
+   * art occupies is only a fixed fraction of *the card*, and a frame containing a
+   * card at an unknown angle has no such fraction. Costs a few tens of
+   * milliseconds against the OCR pass's few hundred, and returns nothing at all
+   * when the build has no artwork index.
+   */
+  const art: ArtOutcome | null =
+    options.artwork !== undefined && card !== null
+      ? await scanArtwork(options.artwork, card)
+      : null;
+
+  const artLeader = art?.match?.best?.card.key ?? null;
+  const match = fuseMatches(fromOcr.match, art?.match ?? null, {
+    // "Verified" means the keypoint pass confirmed the card the *artwork* chose.
+    // When that card is also the one the fusion settles on, the confirmation is
+    // about the answer; when the two recognisers disagreed it is not, and the
+    // fusion treats the match as unverified rather than borrowing the credit.
+    artVerified: art !== null && art.verification.confirmedKey !== null && artLeader !== null,
+  });
+
+  return {
+    text: fromOcr.text,
+    pass: fromOcr.pass,
+    attempts,
+    match,
     durationMs: Date.now() - started,
     card,
     detection,
+    art,
   };
 }
 
@@ -278,11 +328,18 @@ export interface Scanner {
   ) => Promise<OcrOutcome>;
 }
 
-/** Builds the matcher index once from the bundled database. */
+/**
+ * Builds the matcher indexes once from the bundled database.
+ *
+ * The artwork index is decoded here rather than per scan for the same reason the
+ * card index is: it is a fixed ~1,400 entries and a scan should not pay for
+ * parsing it again.
+ */
 export function createScanner(db: CardDatabase): Scanner {
   const index = buildIndex(db);
+  const artwork = getArtIndex(db);
   return {
     index,
-    scan: (photo, options) => scanPhoto(index, photo, options),
+    scan: (photo, options) => scanPhoto(index, photo, { artwork, ...options }),
   };
 }
