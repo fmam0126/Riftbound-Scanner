@@ -1,11 +1,11 @@
 /**
  * On-device OCR for Riftbound card numbers.
  *
- * Everything here runs locally: the camera frame is cropped to the strip where
- * the collector number is printed, Google ML Kit reads the text, and the result
- * is handed to the pure matcher. No image or text ever leaves the device, which
- * is why the app needs no network permission beyond the optional card-data
- * refresh.
+ * Reading the number runs locally: the camera frame is cropped to the strip
+ * where the collector number is printed, Google ML Kit reads the text, and the
+ * result is handed to the pure matcher. The only thing that leaves the device is
+ * the cropped artwork panel, sent to your own art server when one is configured
+ * (`artServer.ts`); without one, nothing is uploaded at all.
  *
  * Accuracy comes from cropping rather than from a better OCR model. Full-frame
  * OCR on a card returns the name, rules text, flavour text and type line, and
@@ -32,14 +32,13 @@ import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import type { CardDatabase, MatchResult } from '../types.ts';
 import { buildIndex, matchOcrText, type CardIndex } from '../logic/match.ts';
 import { fuseMatches } from '../logic/confidence.ts';
-import type { ArtIndex } from '../logic/artMatch.ts';
-import { getArtIndex } from '../data/art.ts';
+import { buildArtCardLookup, type ArtCardLookup } from '../logic/artMatch.ts';
 import {
   detectAndRectifyCard,
   type CardCrop,
   type CardDetection,
 } from './cardDetect.ts';
-import { scanArtwork, type ArtOutcome } from './artScan.ts';
+import { scanArtwork, type ArtOutcome } from './artServer.ts';
 import {
   NUMBER_LABEL_IN_CARD,
   NUMBER_LABEL_IN_GUIDE,
@@ -121,15 +120,16 @@ export interface ScanOptions {
    */
   detectCard?: boolean;
   /**
-   * The artwork matcher's index. When given, the rectified card's artwork is
-   * recognised as well and the two results are fused (`logic/confidence.ts`), so a
-   * number and a picture that agree are treated as a stronger answer than either
-   * alone, and one that disagrees asks instead of guessing.
+   * The card lookup the artwork recogniser binds the server's answer to. When
+   * given, the rectified card's artwork is sent to the art server as well and the
+   * two results are fused (`logic/confidence.ts`), so a number and a picture that
+   * agree are treated as a stronger answer than either alone, and one that
+   * disagrees asks instead of guessing.
    *
-   * Omitted when the build has no artwork index, in which case a scan is read by
+   * Omitted — or with no server configured or reachable — a scan is read by
    * collector number exactly as it was before artwork matching existed.
    */
-  artwork?: ArtIndex;
+  artwork?: ArtCardLookup;
 }
 
 /** Crops an image to a fractional region and returns the new local URI. */
@@ -191,12 +191,12 @@ interface SourceImage {
  * noisier whole-card pass.
  *
  * Once the text has been read, the card's **artwork** is recognised from the same
- * rectified image (see `artScan.ts`), and the two results are fused into the single
+ * rectified image by the art server (see `artServer.ts`), and the two results are fused into the single
  * `match` this returns. The artwork is a genuinely independent second opinion —
  * it fails on a reprint where the text succeeds, and succeeds on a glare where the
  * text fails — so the fusion treats agreement as much stronger evidence than
  * either reading alone, and disagreement as a question rather than a guess. When
- * no artwork index is available the OCR result is returned untouched.
+ * the art server is not available the OCR result is returned untouched.
  */
 export async function scanPhoto(
   index: CardIndex,
@@ -289,23 +289,16 @@ export async function scanPhoto(
    * Only possible once the card has been found, because it reads the artwork out
    * of the rectified card rather than out of the frame: the region of a card the
    * art occupies is only a fixed fraction of *the card*, and a frame containing a
-   * card at an unknown angle has no such fraction. Costs a few tens of
-   * milliseconds against the OCR pass's few hundred, and returns nothing at all
-   * when the build has no artwork index.
+   * card at an unknown angle has no such fraction. Costs one small upload and a
+   * model pass on the server, and returns `unavailable` straight away when the
+   * build has no server configured.
    */
   const art: ArtOutcome | null =
     options.artwork !== undefined && card !== null
       ? await scanArtwork(options.artwork, card)
       : null;
 
-  const artLeader = art?.match?.best?.card.key ?? null;
-  const match = fuseMatches(fromOcr.match, art?.match ?? null, {
-    // "Verified" means the keypoint pass confirmed the card the *artwork* chose.
-    // When that card is also the one the fusion settles on, the confirmation is
-    // about the answer; when the two recognisers disagreed it is not, and the
-    // fusion treats the match as unverified rather than borrowing the credit.
-    artVerified: art !== null && art.verification.confirmedKey !== null && artLeader !== null,
-  });
+  const match = fuseMatches(fromOcr.match, art?.match ?? null);
 
   return {
     text: fromOcr.text,
@@ -331,13 +324,13 @@ export interface Scanner {
 /**
  * Builds the matcher indexes once from the bundled database.
  *
- * The artwork index is decoded here rather than per scan for the same reason the
+ * The artwork lookup is built here rather than per scan for the same reason the
  * card index is: it is a fixed ~1,400 entries and a scan should not pay for
- * parsing it again.
+ * building it again.
  */
 export function createScanner(db: CardDatabase): Scanner {
   const index = buildIndex(db);
-  const artwork = getArtIndex(db);
+  const artwork = buildArtCardLookup(db);
   return {
     index,
     scan: (photo, options) => scanPhoto(index, photo, { artwork, ...options }),

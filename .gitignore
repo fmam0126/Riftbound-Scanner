@@ -17,3 +17,11 @@ web-build/
 
 # Local npm cache, used when the global one is not writable.
 .npm-cache/
+
+# Artwork server (server/): the exported model is large and regenerable
+# (scripts/export-embeddinggemma-onnx.py), and the index depends on it
+# (`dotnet run -- build-index`). Neither is committed.
+server/models/
+server/data/
+server/**/bin/
+server/**/obj/

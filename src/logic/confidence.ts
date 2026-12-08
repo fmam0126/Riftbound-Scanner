@@ -52,11 +52,6 @@ export const CONFLICT_PENALTY = 0.5;
 /** Confidence one recogniser must reach for agreement to count as confirmation. */
 const AGREEMENT_FLOOR = 0.45;
 
-export interface FusionOptions {
-  /** True when the keypoint pass confirmed the artwork of the card art matched. */
-  artVerified?: boolean;
-}
-
 /**
  * Combines two independent confidence readings.
  *
@@ -113,7 +108,6 @@ function agreedKind(ocr: MatchResult, art: MatchResult, combined: number): Match
 export function fuseMatches(
   ocr: MatchResult | null,
   art: MatchResult | null,
-  options: FusionOptions = {},
 ): MatchResult {
   const ocrBest = ocr?.best ?? null;
   const artBest = art?.best ?? null;
@@ -163,7 +157,6 @@ export function fuseMatches(
       contributions: {
         ocr: fromOcr?.best?.confidence ?? null,
         art: fromArt?.best?.confidence ?? null,
-        artVerified: options.artVerified ?? false,
         conflict: false,
       },
     };
@@ -195,7 +188,6 @@ export function fuseMatches(
       contributions: {
         ocr: ocrPick.confidence,
         art: artPick.confidence,
-        artVerified: options.artVerified ?? false,
         conflict: false,
       },
     };
@@ -229,7 +221,6 @@ export function fuseMatches(
       contributions: {
         ocr: ocrPick.confidence,
         art: artPick.confidence,
-        artVerified: options.artVerified ?? false,
         conflict: false,
       },
     };
@@ -259,7 +250,6 @@ export function fuseMatches(
     contributions: {
       ocr: ocrPick.confidence,
       art: artPick.confidence,
-      artVerified: options.artVerified ?? false,
       conflict: true,
     },
   };

@@ -3,9 +3,9 @@
  *
  * `react-native-fast-opencv` throws from its module body when its native half is
  * absent, which is what a development build made before the dependency existed
- * sees. Both `cardDetect.ts` (finding the card) and `artScan.ts` (recognising it)
- * need those bindings and both must survive their absence, so the import is lazy
- * and cached here rather than repeated: importing lazily turns a missing module
+ * sees. `cardDetect.ts` (finding the card) needs those bindings and must survive
+ * their absence, so the import is lazy and cached here rather than repeated:
+ * importing lazily turns a missing module
  * into a normal "unavailable" result, and caching means the first failure is not
  * re-attempted and re-warned on every scan.
  *

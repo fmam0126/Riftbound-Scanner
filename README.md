@@ -5,7 +5,9 @@ with your phone camera and tracking what you own.
 
 Point the camera at the collector number printed at the bottom-left of a card
 (`OGN-010`, `SFD-001`, …) and the app identifies the card and marks it as owned.
-Everything runs on-device — no images or text are ever uploaded.
+The number is read on-device. The one thing that can leave the phone is the
+cropped **artwork panel**, and only to an art server you run yourself (section
+2a); without one configured, nothing is uploaded at all.
 
 ---
 
@@ -172,73 +174,103 @@ opposite problem — a large, high-contrast picture that is different for almost
 every card — so it is read as a **second, independent opinion**, and the two are
 combined (section 2b).
 
-**Why this works here and not in general.** This is not image search. The card has
-already been found and *rectified*, so the query and the reference describe the
-same view of the same object: upright, cropped to the card's edge, in the card's
-true proportions. The region of a card that holds the artwork is therefore a fixed
-fraction of the image, and a fixed fraction means the two can be compared
-pixel-for-pixel rather than searched for.
+**It runs on a server you host.** The artwork is recognised by
+[EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), Google's
+multimodal embedding model, running in a small ASP.NET Core service in `server/`.
+The phone cuts the artwork panel out of the card it has already found and
+rectified, uploads that panel (a ~350 px JPEG, nothing else), and gets back the
+closest reference cards. Reading the collector number stays on the phone.
 
-**Stage 1 — the whole picture, as 145 characters.** The artwork panel is reduced
-to a 32×32 luma image and a 4×4 colour grid, and described by three things
-(`src/logic/artSignature.ts`):
+```
+phone:  find + rectify card ─► OCR passes (on-device, unchanged)
+                            └► crop the art panel ─► POST /v1/art/match ─► server
+server: decode ─► resize ─► EmbeddingGemma 2 (ONNX Runtime) ─► 256-d vector
+        ─► cosine similarity against every reference card ─► top 6 {key, similarity}
+phone:  logic/artMatch.ts decides what the ranking means ─► fused with OCR (2b)
+```
 
-| Component | What it sees | What it survives |
-| --- | --- | --- |
-| **pHash** | Low-frequency DCT of the luma, thresholded at the median | Noise, JPEG ringing, slight focus error |
-| **dHash** | The sign of the brightness step between adjacent pixels | Any change of exposure or contrast |
-| **Colour grid** | Mean colour per cell, normalised per channel | The camera's white balance (by construction) |
+**Why this works here and not in general.** This is not open-ended image search.
+The card has already been found and *rectified*, so the query and the reference
+describe the same view of the same object: upright, cropped to the card's edge, in
+the card's true proportions. The artwork panel is therefore a fixed fraction of
+the image on both sides, and the comparison is one picture against ~1,250 known
+pictures.
 
-The three are combined into one 0–1 similarity, and scoring every card in the
-database costs one pass over ~64 hash bytes and 48 colour bytes each — under a
-millisecond in JavaScript, so there is no index and no shortlist data structure.
-The stored form is 145 hex characters per card, ~200 KB for the whole database.
+**What the server does.** One request is: decode the upload, shrink it to the
+reference images' level of detail (the catalogue images are 200 px cards, so their
+art panel is 176 × 136 — comparing a sharp phone photo against that at full
+resolution would compare resolutions as much as pictures), resize to the model's
+432 × 336 input with the same Pillow bicubic filter the model was trained with,
+embed, truncate to 256 dimensions (EmbeddingGemma 2 is trained with Matryoshka
+representation learning, so its leading 256 dims keep nearly all the quality),
+and rank every reference card by cosine similarity. ~1,250 × 256 floats is small
+enough that the ranking is a brute-force sweep in well under a millisecond; the
+time goes into the model.
 
-**Stage 2 — the local details.** A global description summarises, and two
-printings that share a picture summarise the same way. So the best few cards from
-stage 1 are checked with **ORB keypoints matched by brute-force Hamming distance**
-(`src/scan/artScan.ts`), which compares *where* things are rather than what the
-picture is like on average. Both the scan and the reference are reduced to the same
-80×62 box first, because ORB descriptors are only comparable at the same scale.
-This stage runs on the top 4 candidates only: a descriptor pass per card is
-affordable for a shortlist and not for 1,247 cards.
+**What stays on the phone, and why.** The server only *ranks*. Deciding what a
+ranking means — is the leader a card at all, is it far enough ahead of the rest to
+be believed, are two printings tied because they share one picture — is
+`src/logic/artMatch.ts`, pure TypeScript, unit tested against the real card
+database like the OCR matcher. A similarity is not a probability: every Riftbound
+card is a painted illustration in the same frame, so even the best *wrong* card
+typically scores above 0.9. What identifies a card is the **margin** — the right card with a
+clear lead over the best wrong one — so confidence is built from both the leader's
+similarity and its lead, and a close second turns the scan into a question.
 
-**Measured, not asserted.** `tests/artMatch.test.ts` scores the entire index and
-replays a fixture of simulated photographs (`tests/fixtures/art-queries.json`,
-written by `npm run build:art -- --queries`):
+**Measured, not asserted.** `dotnet run -- build-index` builds the index and then
+replays simulated phone scans of the reference cards — a slightly misplaced crop,
+white balance and exposure shifts, a specular glare on half of them, and a second
+generation of JPEG — and writes `server/data/art-index-report.json`:
 
-| Measurement | Result |
+| Measurement (300 simulated scans, 1,382 cards, 70 vision tokens) | Result |
 | --- | --- |
-| Every card identified from its own artwork | 1247 / 1247 |
-| Simulated photographs identified (top-1) | 97.2% |
-| ...within the top 5 (what the confirm sheet offers) | 100% |
-| Mean similarity of the winning card | 0.910 |
+| Right card ranked first | 265 / 300 (88.3%) |
+| ...within the top 5 (what the confirm sheet offers) | 299 / 300 (99.7%) |
+| Similarity of the right card (median, 5th percentile) | 0.966, 0.926 |
+| Similarity of the best *wrong* card (median, 95th percentile) | 0.926, 0.978 |
+| Server time per image on a 16-thread laptop CPU | 0.74 s |
 
-The simulated photographs model what a phone does to a picture of a card:
-auto-exposure and white balance, a different tone curve, soft focus, sensor noise,
-a second generation of JPEG, and — the case that genuinely hurts — a specular
-**glare** that hides part of the picture rather than degrading all of it. There are
-80 of them, sampled evenly across the sets so the figure is not a statement about
-one art style.
+Nearly every miss is a different *printing of the same picture* — a promo
+reprint against its base card (`OPP-024` for `OGN-024`), a Signature against an
+Overnumbered — where the art is near-identical and the collector number is what
+tells them apart. That is the job the two recognisers split between them: the
+picture narrows ~1,400 cards to the right one or its reprint, and the number
+picks the printing. In every miss the wrong card led by at most 0.021, which is
+why the artwork alone saves a card only with a lead of 0.04 or more.
 
-The honest limitation, stated in the fixture's own header: those degradations are
-**modelled, not captured**, so 97.2% means "survives the effects listed above" and
-cannot prove anything about effects that were not modelled.
+**Vision token budget.** EmbeddingGemma 2 can spend 70 to 1,120 tokens on an
+image; its default is 280. At 280 the 176 × 136 artwork is upscaled to 912 × 672,
+most of those tokens see interpolated pixels, and an image took ~4 s on the same
+CPU — slower than the app's 5 s timeout allows and far behind a scanner that
+fires every 1.8 s. 70 tokens (a 432 × 336 input) is the default. A 140-token
+comparison was started and not completed, so whether the extra tokens buy
+accuracy on this data is unmeasured; `--soft-tokens 140` on the export and a
+rebuilt index is how to find out.
+
+The thresholds in `artMatch.ts` are set from that report. The honest limitation is
+the same as before: the degradations are **modelled, not captured**, so the figure
+says the model survives those effects and cannot prove anything about effects that
+were not modelled.
 
 **Two cards share an artwork, and no matcher can fix that.** TCGplayer publishes
 the *same picture* for some pairs — promo reprints of a base card, and the
-"Signature" and "Overnumbered" printings of one number. 19 such pairs exist in the
-database today, and their signatures are byte-identical. That is not a bug to be
-chased: the images are the same image. Those scans become a **question** listing
-both printings, which is exactly what OCR already does for printings that share a
-number, and it is why the app never guesses between alternatives it cannot
-distinguish.
+"Signature" and "Overnumbered" printings of one number. Their embeddings are
+identical, so they tie exactly, and those scans become a **question** listing both
+printings — exactly what OCR already does for printings that share a number.
 
-**167 cards (11.8%) have no reference image.** TCGplayer's CDN returns 403 for
-them — the images are gone upstream, not merely rate-limited. They are recorded in
-`art.json` as known gaps, they are simply absent from the index, and those cards are
-read by collector number as they always were. `npm run verify:art` distinguishes
-this expected gap from an index that is merely out of date.
+**32 cards have no reference image.** TCGplayer's CDN returns 403 or 404 for
+them — the images are gone upstream. They are recorded in the index manifest as
+`missing`, they are absent from the index, and those cards are read by collector
+number as they always were. The other 1,382 of the database's 1,414 are indexed.
+
+**When there is no server.** The server is optional. A build without
+`EXPO_PUBLIC_ART_SERVER_URL`, or a server that is down, slow (over 5 s) or has no
+model loaded, reports `art unavailable` with the reason on the diagnostics line,
+and the scan is read by collector number alone. That is the same behaviour the app
+had before artwork matching existed, which is what keeps the OCR path's tests
+meaningful.
+
+See [Running the art server](#running-the-art-server) for setup.
 
 ### 2b. One answer, from two opinions
 
@@ -259,7 +291,7 @@ that into a single number:
   pick as an alternative, they are agreeing about a tie rather than contradicting
   each other, and the sheet says so.
 - **One witness is one witness.** A match supported by only one recogniser keeps its
-  own confidence. With no artwork index in the build, a scan behaves exactly as it
+  own confidence. With no art server available, a scan behaves exactly as it
   did before artwork matching existed, which is what keeps the OCR path's behaviour
   — and its tests — meaningful.
 
@@ -316,21 +348,9 @@ Sealed product (booster boxes, champion decks, bundles) carries no `Number` fiel
 at all and is skipped. Regenerating reports every skipped product, so a change
 upstream is visible rather than silent.
 
-The artwork index (`src/data/art.json`) is generated the same way, from the
-`imageUrl` each card already carries, and is what the recogniser in section 2a
-reads. It is one file with two parts:
-
-| Part | Size | Read when |
-| --- | --- | --- |
-| 1,247 signatures | ~200 KB | Every scan, scored against the whole database |
-| 1,247 reference thumbnails (80×62 grayscale JPEG) | ~2.9 MB | Every scan, for the top 4 candidates only |
-
-That ~3 MB is the price of recognising a card without reading it, and it is
-measurable rather than hidden: the compiled Android bundle is 5.9 MB, of which
-about 3 MB is this file (a JSON import is embedded in the bundle as its own text).
-`npm run build:art -- --no-thumbs` writes the signatures alone (~240 KB), which
-leaves artwork matching working with a lower confidence ceiling instead of the
-keypoint pass to confirm it; the app reports the pass as unavailable and carries on.
+The artwork index is not part of the app. The art server builds its own from the
+same `imageUrl` each card carries (`dotnet run -- build-index`, section 2a), so the
+app bundle carries no artwork data at all.
 
 ### 5. Exporting the collection
 
@@ -397,6 +417,9 @@ Files app on iOS. `src/export/deliver.ts` holds the routing; the screens hold no
   already enables (`newArchEnabled` in `app.json`). The app runs without it —
   detection reports itself unavailable and the outline crop is used — so a stale
   build degrades rather than breaking.
+- **The art server (optional):** the .NET 10 SDK, and once, to export the model,
+  Python 3.12+ with the packages in `scripts/requirements-onnx.txt`. About 1.5 GB
+  of free memory while it runs. See [Running the art server](#running-the-art-server).
 
 ## Setup
 
@@ -420,6 +443,50 @@ build by default. You can confirm that from the banner it prints: it should say
 
 On first launch the app asks for camera access. Nothing else is requested — the
 microphone permission is explicitly disabled in `app.json`.
+
+### Running the art server
+
+Artwork matching needs the server in `server/` (ASP.NET Core, .NET 10). Without it
+the app works exactly as before, by collector number alone. Three steps, the first
+two once:
+
+```bash
+# 1. Export EmbeddingGemma 2's image path to ONNX (once; downloads ~1.4 GB of weights).
+python -m venv .cache/onnx-venv
+.cache/onnx-venv/Scripts/python -m pip install -r scripts/requirements-onnx.txt   # bin/ on macOS/Linux
+.cache/onnx-venv/Scripts/python scripts/export-embeddinggemma-onnx.py
+
+# 2. Embed every reference card and measure the index (~0.75 s per card on a laptop CPU, ~20 min).
+npm run server:build-index
+
+# 3. Serve it on port 5080 on every interface, so a phone on the same network can reach it.
+npm run server
+```
+
+Step 1 writes `server/models/embeddinggemma2-image.onnx` (~1.2 GB) and
+`preprocess.json`, the input contract the server reads. It checks the exported
+graph twice before writing anything: against the stock Hugging Face pipeline
+(cosine 0.9995 — the only difference is float32 against bfloat16), and the ONNX
+file against PyTorch (cosine 1.000000). The graph contains the whole image path —
+vision tower, the Gemma text transformer the image tokens run through, and mean
+pooling — but not the 262k-token vocabulary table, since the four text tokens
+around an image are always the same and are stored as constants. The model is
+Apache-2.0. Step 2 writes `server/data/`. Both directories are gitignored and are
+rebuilt by these commands.
+
+Then point the app at it in a `.env` file at the repository root (gitignored),
+using the computer's address on your network, and restart the bundler:
+
+```bash
+EXPO_PUBLIC_ART_SERVER_URL=http://192.168.1.20:5080
+```
+
+`GET /health` says whether the model and index loaded and how many cards it knows.
+A development build may talk plain HTTP to a LAN address (the debug manifest
+allows cleartext traffic); **a release build will not**, so a deployed server
+needs HTTPS. The app sends one artwork JPEG per scan and nothing else, but it is
+your server: anyone who can reach the port can use it, so keep it on a network
+you trust or put it behind your own authentication.
 
 ### If scanning reports the native module is "not linked"
 
@@ -453,13 +520,13 @@ outline rather than to a card the app found, and a rebuild is what changes that.
 | --- | --- |
 | `npm start` | Start the Metro bundler for an installed dev build |
 | `npm run android` / `npm run ios` | Prebuild, compile and install natively |
-| `npm test` | Run the unit test suite (248 tests, no device needed) |
+| `npm test` | Run the unit test suite (242 tests, no device needed) |
 | `npm run typecheck` | TypeScript, no emit |
 | `npm run build:cards` | Regenerate the card database from TCGCSV |
 | `npm run verify:cards` | Validate the committed card database offline |
-| `npm run build:art` | Regenerate the artwork index from TCGplayer's card images |
-| `npm run build:art:refresh` | The same, ignoring the image cache in `.cache/art/` |
-| `npm run verify:art` | Validate the committed artwork index offline |
+| `npm run server` | Start the art server on port 5080 |
+| `npm run server:build-index` | Embed every reference card and write the index + accuracy report |
+| `npm run server:test` | Run the server's tests (`dotnet test server`) |
 
 Using the app: **Scan** to add cards, **Collection** to review progress (filter by
 set, sort, long-press a row to remove a copy), **Export** to get the collection out
@@ -476,8 +543,7 @@ src/
     normalize.ts    Glyph-confusion model, digit/place-weighted distances
     parseOcr.ts     OCR text -> structured card identifier
     match.ts        Identifier -> card, with confidence and ambiguity handling
-    artSignature.ts Artwork -> pHash, dHash and a colour grid (pure)
-    artMatch.ts     Signature -> ranked cards, with a margin-aware confidence (pure)
+    artMatch.ts     Server ranking -> match, with a margin-aware confidence (pure)
     confidence.ts   Two recognisers -> one answer and one confidence (pure)
     exportCollection.ts  Collection -> card-code list or CSV (pure)
   scan/
@@ -485,7 +551,7 @@ src/
     quad.ts         Which four-sided contour is the card, and how good it is (pure)
     opencv.ts       The one lazy import of the native OpenCV binding
     cardDetect.ts   OpenCV: find the card, straighten it, write it to the cache
-    artScan.ts      Rectified card -> artwork signature and ORB keypoints
+    artServer.ts    Rectified card -> art panel -> art server -> artMatch
     ocr.ts          Rectified card -> on-device ML Kit -> fuse -> matcher
   export/
     deliver.ts      Clipboard, share sheet, and save-to-folder routing
@@ -494,14 +560,21 @@ src/
   screens/          Scan, Collection, Browse
   components/       ui.tsx shared pieces, ExportSheet.tsx
   data/cards.json   Generated card database (committed)
-  data/art.json     Generated artwork index: signatures + reference thumbnails
   types.ts          Shared domain types
 scripts/
   build-card-db.ts  TCGCSV -> data/cards.json
-  build-art-db.ts   TCGplayer images -> data/art.json, and the accuracy fixture
+  export-embeddinggemma-onnx.py  EmbeddingGemma 2 -> server/models/*.onnx (once)
   strip-image-metadata.ts  Remove EXIF from a JPEG without re-encoding it
-tests/              248 unit tests over the pure logic, run against real data
-  fixtures/art-queries.json  Simulated scans, for the artwork accuracy numbers
+tests/              242 unit tests over the pure logic, run against real data
+server/             The art server (ASP.NET Core, .NET 10)
+  src/RiftboundArt.Server/
+    Program.cs      POST /v1/art/match, GET /health, and the build-index command
+    ArtEngine.cs    Upload -> reference-sized art -> embedding -> top-K
+    Embedding/      ONNX Runtime session and the model's input contract
+    Imaging/        Decoding, cropping, and a port of Pillow's bicubic resize
+    Index/          The reference vectors and the cosine search
+    Build/          Index builder and the simulated-scan evaluation
+  tests/            xUnit: index, resampling, endpoints, and the real model when present
 testImage/
   ogn-160.jpg       Real card photo used to measure the card and label geometry
 ```
@@ -570,7 +643,18 @@ that cannot run without a device, which is exactly why everything downstream of
 them is pure.
 
 The test runner is Node's built-in one, so there is no bundler or transform step
-in the test path. `tests/cardData.test.ts` separately covers the generator's
+in the test path. `tests/artMatch.test.ts` covers how the art server's ranking
+becomes a match — a decisive leader, a near miss, two printings with one picture,
+a picture that is no card — and checks that the server crops the same artwork
+panel as the app (`ArtRegionInCard` in the server's `appsettings.json` against
+`ART_IN_CARD`).
+
+`npm run server:test` runs the server's xUnit suite: the cosine search and its
+tie order, Matryoshka truncation, the index file format, the resize matching
+Pillow byte for byte (against a fixture Pillow itself produced), and the HTTP
+endpoint through an in-memory host — a good upload, a non-image, a missing field,
+an oversized upload, and a server with no model. When the exported model and
+index exist locally it also runs simulated scans through the real model. `tests/cardData.test.ts` separately covers the generator's
 handling of the messy promo formats above.
 
 `tests/exportCollection.test.ts` pins both export formats against the real
@@ -585,6 +669,15 @@ database, including the cases that would fail silently:
 - exporting all 1414 cards must lose no row
 
 ## Known limitations
+
+- **Artwork matching has only seen simulated scans.** The accuracy in section 2a
+  comes from reference images degraded on purpose, not from photographs, and the
+  thresholds in `src/logic/artMatch.ts` are set from that report. The diagnostics
+  line prints the server's top card and its similarity on every scan, which is
+  what to tune against once real scans are coming in.
+- **Artwork matching needs your server and a network.** It is the one part of the
+  scanner that is not on-device. Offline, or with the server down, scans fall back
+  to the collector number, which is how the app worked before.
 
 - **The camera path is not verified end-to-end on a device.** The matcher and the
   scan geometry are tested against real data and a real card photo, but ML Kit's

@@ -90,7 +90,6 @@ describe('fuseMatches', () => {
     assert.deepEqual(fused.contributions, {
       ocr: 0.62,
       art: null,
-      artVerified: false,
       conflict: false,
     });
   });
@@ -116,7 +115,6 @@ describe('fuseMatches', () => {
     const fused = fuseMatches(
       match(['OGN-010'], 'fuzzy', 0.8),
       match(['OGN-010'], 'fuzzy', 0.85, 'art'),
-      { artVerified: true },
     );
 
     assert.equal(fused.source, 'both');
@@ -128,7 +126,6 @@ describe('fuseMatches', () => {
     // well clear of the threshold that saves without asking.
     assert.equal(fused.kind, 'fuzzy');
     assert.equal(isConfidentMatch(fused), true);
-    assert.equal(fused.contributions?.artVerified, true);
     assert.match(fused.reason, /artwork agrees/i);
   });
 

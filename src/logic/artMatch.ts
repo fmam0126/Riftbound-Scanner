@@ -1,210 +1,190 @@
 /**
- * Matching a scanned card's artwork against the bundled art database.
+ * Turning the artwork server's ranking into a match the app can act on.
  *
- * Why this is a different shape of problem from OCR matching
- * ---------------------------------------------------------
- * `match.ts` reasons about how a six-character identifier could have been
- * misread, and its whole difficulty is that the same string maps to several
- * cards. Artwork has the opposite property: the maps are almost all distinct, so
- * the work is not correction but *ranking* — score every card, and decide whether
- * the leader is far enough ahead of the rest to be believed.
+ * Where the work is split
+ * -----------------------
+ * The art server (`server/`, ASP.NET Core) does the part that needs a model: it
+ * embeds the scanned artwork with EmbeddingGemma 2 and returns the closest
+ * reference cards by cosine similarity. *Deciding* what that ranking means — is
+ * the leader a card at all, is it far enough ahead to be believed, is it a tie
+ * between two printings that share one picture — happens here, in pure TypeScript,
+ * for the same reason the OCR matcher lives in `match.ts`: it is the part where
+ * accuracy is won or lost, and it is unit tested on a laptop without a phone or a
+ * server.
  *
- * Two things make that affordable on a phone:
+ * Reading a cosine similarity
+ * ---------------------------
+ * A similarity is not a probability. Every Riftbound card is a painted
+ * illustration in the same frame, so EmbeddingGemma puts even the best *wrong*
+ * card at 0.84-0.99 (median 0.93) on a simulated scan, while the right card
+ * scores 0.89-0.99 (median 0.97). A high score on its own means little; what
+ * separates an identification from a near miss is the **margin** — the right card
+ * with a clear lead over the best wrong one. Confidence is therefore built from both — how high the leader
+ * is above the floor at which a picture is "some card", and how far it is ahead
+ * of the runner-up — with the thresholds set from the server's evaluation report
+ * (`dotnet run -- build-index` writes it to `server/data/art-index-report.json`).
+ * The numbers quoted on the constants below are from that report: 300 simulated
+ * scans against 1,382 cards, at a 70-token vision budget.
  *
- *   - **The query is already canonical.** `cardDetect.ts` rectifies the card, so
- *     the query and the reference describe the same view, which is why a 200-byte
- *     descriptor is enough and why no spatial index is needed: scoring all ~1,400
- *     cards costs one pass over 64 hash bytes and 48 colour bytes each, which is
- *     well under a millisecond in JavaScript.
- *   - **The score is designed to be read as a probability.** Every component is
- *     already a fraction of a maximum error, so the combined number means the same
- *     thing for every card, and the confidence below can be built from it rather
- *     than invented around it.
- *
- * The leader is not simply the highest score. What matters is the *margin*: one
- * card at 0.93 with the field at 0.55 is a certain identification, while 0.93
- * followed by 0.91 is two printings that differ only in a corner of the art and
- * must be asked about. Confidence therefore rises with the score and falls as the
- * runner-up closes the gap.
+ * One witness, never certainty
+ * ----------------------------
+ * The artwork is a single recogniser. Nearly every miss in the report is a
+ * printing of the same picture — a promo reprint, a Signature against an
+ * Overnumbered — which the collector number tells apart and the artwork cannot.
+ * So the artwork saves a card on its own only with a decisive lead; anything
+ * closer stays below the auto-accept threshold, as a hint that
+ * `logic/confidence.ts` compounds with the collector number when the two agree.
+ * Two printings TCGplayer publishes the *identical* image for embed identically,
+ * tie exactly, and become a question — the rule the OCR path applies to a shared
+ * number.
  */
 
 import type { CardDatabase, CardRecord, MatchKind, MatchResult } from '../types.ts';
-import {
-  artSimilarity,
-  decodeSignature,
-  type ArtSignature,
-  type ArtSignatureJson,
-} from './artSignature.ts';
+import { AUTO_ACCEPT_CONFIDENCE } from './match.ts';
 
 /**
- * Similarity below which a candidate is not a card at all.
+ * Below this the leader is not a card from the database.
  *
- * Deliberately loose: this stage exists to *shortlist*, and a false negative
- * here is unrecoverable — the right card can never come back once it has been
- * dropped. The precision comes from the confidence rules and, when available,
- * the keypoint pass, both of which can demote a weak leader into a question
- * rather than an answer.
+ * The right card never scored under 0.887 in the report, and the best wrong card
+ * never under 0.845, so a leader below 0.85 is a picture that resembles nothing
+ * the index holds. Deliberately on the loose side: dropping the right card is
+ * unrecoverable, while a weak leader is still held back by the rules below.
  */
-export const MIN_ART_SIMILARITY = 0.55;
+export const MIN_ART_SIMILARITY = 0.85;
 
-/** How far behind the leader still counts as a plausible card. */
-const ART_CANDIDATE_WINDOW = 0.12;
+/** A leader this similar counts as a full-strength resemblance (the right card's 95th percentile). */
+export const STRONG_ART_SIMILARITY = 0.98;
 
-/** Two candidates this close are a genuine tie and must be asked about. */
-const ART_AMBIGUITY_EPSILON = 0.02;
+/**
+ * A lead of this much over the best other card is decisive.
+ *
+ * In every miss in the report the wrong winner led the right card by at most
+ * 0.021. Twice that is required before the artwork alone may save a card.
+ */
+export const DECISIVE_ART_MARGIN = 0.04;
+
+/** How far behind the leader a card is still offered as an alternative (every miss was within 0.021). */
+const ART_CANDIDATE_WINDOW = 0.04;
+
+/**
+ * Two candidates this close are the same picture and must be asked about.
+ *
+ * Kept tight on purpose. Near-identical printings land within ~0.02 of each other
+ * and are already held below auto-accept by the margin rule; calling them a *tie*
+ * would also turn an agreeing, exact collector-number read into a question (see
+ * `agreedKind` in `confidence.ts`), when the number is precisely what tells them
+ * apart.
+ */
+export const ART_AMBIGUITY_EPSILON = 0.003;
 
 /** How many alternatives to hand the UI. */
 const MAX_ART_CANDIDATES = 6;
 
 /**
- * Ceiling on a match that only the signature stage supported.
- *
- * Without keypoint verification there is one witness rather than two, so the
- * result is never allowed to reach certainty — it can still auto-accept, because
- * a decisive signature lead on a rectified card is a strong signal, but the top of
- * the range stays out of reach and `describeArtMatch` says so.
+ * Ceiling on any artwork-only match: one witness is never certainty. It still
+ * clears the auto-accept threshold, so a decisive picture can save a card on its
+ * own, but `confidence.ts` can only reach the top of the range with the collector
+ * number agreeing.
  */
-const UNVERIFIED_CEILING = 0.9;
+const ART_CONFIDENCE_CEILING = 0.9;
 
-/** Similarity at which an unverified match is treated as certain enough to save. */
-const UNVERIFIED_EXACT_SIMILARITY = 0.97;
+/**
+ * Ceiling on a leader *without* a decisive lead: below the auto-accept threshold,
+ * so the artwork alone asks, while still counting as evidence when the collector
+ * number names the same card.
+ */
+const UNDECIDED_ART_CEILING = AUTO_ACCEPT_CONFIDENCE - 0.05;
 
-/** Multiplier applied when the keypoint pass contradicts the signature leader. */
-const CONTRADICTION_PENALTY = 0.5;
+/** Similarity at which an artwork match with a decisive lead is treated as exact. */
+export const EXACT_ART_SIMILARITY = 0.97;
 
-/** Multiplier applied when the keypoint pass ran but confirmed nobody. */
-const INCONCLUSIVE_PENALTY = 0.8;
-
-/** An artwork signature bound to the card it came from. */
-export interface ArtIndexEntry {
-  card: CardRecord;
-  signature: ArtSignature;
+/** One card the server ranked. */
+export interface ArtServerCandidate {
+  key: string;
+  similarity: number;
 }
 
-export interface ArtIndex {
-  entries: readonly ArtIndexEntry[];
+/** The body of `POST /v1/art/match`. */
+export interface ArtServerResponse {
+  model: string;
+  dims: number;
+  durationMs: number;
+  candidates: ArtServerCandidate[];
 }
 
 /**
- * Binds the stored signatures to the card database.
- *
- * Cards with no signature are skipped rather than failing: a set added to the
- * database before the art index was regenerated should simply be invisible to
- * this stage, leaving OCR to recognise it as before.
+ * Validates a response body. The server is a separate deployment, possibly a
+ * different version, so its JSON is checked rather than trusted; anything
+ * malformed is reported as such instead of crashing the scan.
  */
-export function buildArtIndex(
-  db: CardDatabase,
-  signatures: Record<string, ArtSignatureJson>,
-): ArtIndex {
-  const entries: ArtIndexEntry[] = [];
-  for (const card of db.cards) {
-    const stored = signatures[card.key];
-    if (stored === undefined) continue;
-    entries.push({ card, signature: decodeSignature(stored) });
+export function parseArtServerResponse(body: unknown): ArtServerResponse | null {
+  if (typeof body !== 'object' || body === null) return null;
+  const record = body as Record<string, unknown>;
+  if (!Array.isArray(record.candidates)) return null;
+
+  const candidates: ArtServerCandidate[] = [];
+  for (const item of record.candidates) {
+    if (typeof item !== 'object' || item === null) return null;
+    const { key, similarity } = item as Record<string, unknown>;
+    if (typeof key !== 'string' || typeof similarity !== 'number' || !Number.isFinite(similarity)) return null;
+    candidates.push({ key, similarity });
   }
-  return { entries };
+
+  return {
+    model: typeof record.model === 'string' ? record.model : 'unknown',
+    dims: typeof record.dims === 'number' ? record.dims : 0,
+    durationMs: typeof record.durationMs === 'number' ? record.durationMs : 0,
+    candidates,
+  };
 }
 
-/** One scored candidate. */
-export interface ArtCandidate {
+/** Card lookup by key, built once per database. */
+export type ArtCardLookup = ReadonlyMap<string, CardRecord>;
+
+export function buildArtCardLookup(db: CardDatabase): ArtCardLookup {
+  return new Map(db.cards.map((card) => [card.key, card]));
+}
+
+/** A ranked candidate bound to its card. */
+interface Ranked {
   card: CardRecord;
   similarity: number;
-  /** Bits of each hash that differed, kept for the diagnostics line. */
-  pHamming: number;
-  dHamming: number;
-  colorError: number;
 }
 
 /**
- * What the keypoint pass made of the signature shortlist.
+ * Confidence from the leader's similarity and its lead over the runner-up.
  *
- * The signature stage is a global description of the whole artwork and can be
- * fooled by a large repeat of the same subject across two printings; keypoints
- * are local and cannot. Where the two disagree, the honest answer is a question,
- * so a contradiction demotes the match rather than overruling it — keypoint
- * matching on a 64-pixel-wide reference is the weaker witness of the two.
+ * `strength` places the leader between the floor (0) and a strong resemblance
+ * (1); the margin factor ramps from 0.55 at a photo finish to 1 at a decisive
+ * lead, so a wide-open field leaves the strength untouched and a close one
+ * roughly halves it.
  */
-export interface ArtVerification {
-  /** True when the pass ran at all; false means no reference images are bundled. */
-  available: boolean;
-  /** Strength (0-1) the keypoint pass gave the card, when it agreed it was right. */
-  confirmedKey: string | null;
-  confirmedStrength: number;
-  /** True when the pass matched the card clearly better than the signature leader. */
-  contradicted: boolean;
-  /** One line for the diagnostics display. */
-  detail: string;
-}
-
-/** Verification is absent, e.g. when no reference thumbnails are bundled. */
-export const NO_ART_VERIFICATION: ArtVerification = {
-  available: false,
-  confirmedKey: null,
-  confirmedStrength: 0,
-  contradicted: false,
-  detail: 'no reference images',
-};
-
-/**
- * Ranks every card by how much its artwork resembles the query.
- *
- * A full scan over the database, deliberately: see the module note. The sort is
- * over ~1,400 numbers, which is not worth an index either.
- */
-export function artCandidates(
-  index: ArtIndex,
-  query: ArtSignature,
-  limit = MAX_ART_CANDIDATES,
-): ArtCandidate[] {
-  const scored: ArtCandidate[] = [];
-  for (const entry of index.entries) {
-    const { score, pHamming, dHamming, colorError } = artSimilarity(query, entry.signature);
-    scored.push({ card: entry.card, similarity: score, pHamming, dHamming, colorError });
-  }
-
-  scored.sort(
-    (a, b) =>
-      b.similarity - a.similarity ||
-      // Equal scores are broken by card key so the order is stable across runs.
-      a.card.key.localeCompare(b.card.key),
-  );
-
-  if (scored.length === 0) return [];
-
-  const best = (scored[0] as ArtCandidate).similarity;
-  if (best < MIN_ART_SIMILARITY) return [];
-  return scored.filter((c) => c.similarity >= best - ART_CANDIDATE_WINDOW).slice(0, limit);
-}
-
-/**
- * Turns the leader's score and its lead over the field into a confidence.
- *
- * The margin term is what separates "this is the card" from "this is one of two
- * cards": it ramps from 1 down to ~0.55 as the runner-up approaches the leader,
- * so a wide-open field leaves the score untouched and a photo finish halves it.
- */
-function confidenceFor(leader: ArtCandidate, runnerUp: ArtCandidate | null): number {
-  const margin = runnerUp === null ? 1 : leader.similarity - runnerUp.similarity;
-  // A gap of 0.08 or more is decisive; below that the ramp applies.
-  const decisiveness = Math.min(1, margin / 0.08);
+export function artConfidence(leader: number, runnerUp: number | null): number {
+  const strength = Math.max(0, Math.min(1, (leader - MIN_ART_SIMILARITY) / (STRONG_ART_SIMILARITY - MIN_ART_SIMILARITY)));
+  const margin = runnerUp === null ? DECISIVE_ART_MARGIN : leader - runnerUp;
+  const decisiveness = Math.max(0, Math.min(1, margin / DECISIVE_ART_MARGIN));
   const marginFactor = 0.55 + 0.45 * decisiveness;
-  return Math.max(0, Math.min(1, leader.similarity * marginFactor));
+  return Math.min(ART_CONFIDENCE_CEILING, (0.5 + 0.5 * strength) * marginFactor);
 }
 
 /**
- * Matches artwork alone, with an optional keypoint verdict on the shortlist.
+ * Matches a scan from the server's ranking.
  *
  * Returns a {@link MatchResult} so it can be fused with the OCR result and shown
- * by the same UI; `parsed` is null because no text was involved.
+ * by the same UI; `parsed` is null because no text was involved. Keys the app's
+ * card database does not know (a server built from a newer database) are dropped,
+ * since the app could not record them anyway.
  */
-export function matchArt(
-  index: ArtIndex,
-  query: ArtSignature,
-  verification: ArtVerification = NO_ART_VERIFICATION,
-): MatchResult {
-  const candidates = artCandidates(index, query);
+export function matchArt(cards: ArtCardLookup, response: ArtServerResponse): MatchResult {
+  const ranked: Ranked[] = [];
+  for (const candidate of response.candidates) {
+    const card = cards.get(candidate.key);
+    if (card !== undefined) ranked.push({ card, similarity: candidate.similarity });
+  }
+  ranked.sort((a, b) => b.similarity - a.similarity || a.card.key.localeCompare(b.card.key));
 
-  if (candidates.length === 0) {
+  const leader = ranked[0];
+  if (leader === undefined || leader.similarity < MIN_ART_SIMILARITY) {
     return {
       kind: 'none',
       parsed: null,
@@ -215,59 +195,38 @@ export function matchArt(
     };
   }
 
-  const leader = candidates[0] as ArtCandidate;
-  const runnerUp = candidates[1] ?? null;
+  const plausible = ranked
+    .filter((c) => c.similarity >= leader.similarity - ART_CANDIDATE_WINDOW)
+    .slice(0, MAX_ART_CANDIDATES);
+  const runnerUp = ranked[1] ?? null;
+  const lead = runnerUp === null ? Number.POSITIVE_INFINITY : leader.similarity - runnerUp.similarity;
+  const tied = lead <= ART_AMBIGUITY_EPSILON;
+  const decisive = lead >= DECISIVE_ART_MARGIN;
+  const score = artConfidence(leader.similarity, runnerUp?.similarity ?? null);
+  const confidence = decisive ? score : Math.min(score, UNDECIDED_ART_CEILING);
+  const percent = (value: number): number => Math.round(value * 100);
 
-  const tied =
-    runnerUp !== null && leader.similarity - runnerUp.similarity <= ART_AMBIGUITY_EPSILON;
-
-  const base = confidenceFor(leader, runnerUp);
-
-  let confidence = base;
   let kind: MatchKind;
   let reason: string;
-
-  if (verification.available) {
-    if (verification.contradicted) {
-      // Keypoints matched a different card better than the signature leader. The
-      // disagreement is real evidence of ambiguity, so the scan becomes a
-      // question rather than a guess.
-      confidence = base * CONTRADICTION_PENALTY;
-      kind = 'ambiguous';
-      reason =
-        'The artwork is close to more than one card, and the detail check pointed elsewhere — pick the right one.';
-    } else if (verification.confirmedKey === leader.card.key) {
-      // Two independent descriptions of the artwork agree. Combining them the way
-      // independent evidence combines (1 - (1-a)(1-b)) is what makes a verified
-      // art match safe to save without asking.
-      confidence = Math.min(1, 1 - (1 - base) * (1 - verification.confirmedStrength));
-      kind = tied ? 'ambiguous' : 'exact';
-      reason = tied
-        ? 'The artwork matches more than one printing — pick the one you scanned.'
-        : `Artwork matched and the detail check confirmed it (${verification.detail}).`;
-    } else {
-      confidence = base * INCONCLUSIVE_PENALTY;
-      kind = tied ? 'ambiguous' : confidence >= 0.7 ? 'fuzzy' : 'ambiguous';
-      reason = tied
-        ? 'Several printings share this artwork — pick the one you scanned.'
-        : `Artwork matched, but the detail check could not confirm it (${verification.detail}).`;
-    }
+  if (tied) {
+    kind = 'ambiguous';
+    reason = 'The artwork matches more than one printing — pick the one you scanned.';
+  } else if (decisive && leader.similarity >= EXACT_ART_SIMILARITY) {
+    kind = 'exact';
+    reason = `Recognised by artwork (${percent(leader.similarity)}% similar, clear of every other card).`;
+  } else if (decisive) {
+    kind = 'fuzzy';
+    reason = `Recognised by artwork (${percent(leader.similarity)}% similar).`;
   } else {
-    // No second opinion available: never certain, and only decisive enough on
-    // near-identical artwork to be saved without asking.
-    confidence = Math.min(base, UNVERIFIED_CEILING);
-    kind = tied
-      ? 'ambiguous'
-      : leader.similarity >= UNVERIFIED_EXACT_SIMILARITY
-        ? 'exact'
-        : 'fuzzy';
-    reason = tied
-      ? 'The artwork matches more than one printing — pick the one you scanned.'
-      : `Recognised by artwork (${Math.round(leader.similarity * 100)}% similar, ` +
-        `${leader.pHamming}/${leader.dHamming} hash bits differ).`;
+    // A corrected match held below auto-accept rather than 'ambiguous': on its own
+    // it asks, but it still compounds with a collector number that agrees.
+    kind = 'fuzzy';
+    reason =
+      `The artwork is close to more than one card (${percent(leader.similarity)}% vs ` +
+      `${percent(runnerUp?.similarity ?? 0)}%) — check it is the one you scanned.`;
   }
 
-  const matches = candidates.map((candidate) => ({
+  const matches = plausible.map((candidate) => ({
     card: candidate.card,
     // Rank, not confidence: only the leader's confidence is meaningful, and
     // inventing a number for the rest would invite the UI to compare them.

@@ -1,0 +1,10 @@
+# One-time export of EmbeddingGemma 2's image path to ONNX for the artwork server.
+# See scripts/export-embeddinggemma-onnx.py. CPU-only torch is enough.
+torch>=2.15
+torchvision>=0.29
+transformers>=5.27
+onnx>=1.23
+onnxruntime>=1.32
+onnxscript
+pillow
+numpy

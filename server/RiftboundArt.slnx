@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RiftboundArt.Server/RiftboundArt.Server.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RiftboundArt.Server.Tests/RiftboundArt.Server.Tests.csproj" />
+  </Folder>
+</Solution>

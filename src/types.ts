@@ -162,8 +162,6 @@ export interface MatchContributions {
   ocr: number | null;
   /** Confidence from the artwork, or null when no art database was available. */
   art: number | null;
-  /** True when the keypoint pass confirmed the winning card's artwork. */
-  artVerified: boolean;
   /** True when the two recognisers named *different* cards. */
   conflict: boolean;
 }
